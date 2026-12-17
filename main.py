@@ -4,10 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import heapq
 import re
 import shlex
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -21,6 +20,27 @@ class Commit:
     parents: Tuple[str, ...]
 
 
+def merge_sort(items: List, key: Callable = lambda value: value) -> List:
+    """기본 라이브러리 정렬 API 없이 안정적인 병합 정렬을 수행한다."""
+    if len(items) < 2:
+        return list(items)
+    middle = len(items) // 2
+    left = merge_sort(items[:middle], key)
+    right = merge_sort(items[middle:], key)
+    merged = []
+    left_index = right_index = 0
+    while left_index < len(left) and right_index < len(right):
+        if key(left[left_index]) <= key(right[right_index]):
+            merged.append(left[left_index])
+            left_index += 1
+        else:
+            merged.append(right[right_index])
+            right_index += 1
+    merged.extend(left[left_index:])
+    merged.extend(right[right_index:])
+    return merged
+
+
 class Repository:
     """커밋 그래프와 브랜치, HEAD, 사용자 및 검색 역색인을 관리한다."""
 
@@ -31,9 +51,9 @@ class Repository:
         self.head: Optional[str] = None
         self.branches: Dict[str, Optional[str]] = {}
         self.commits: Dict[str, Commit] = {}
-        self.children: Dict[str, Set[str]] = {}
-        self.author_index: Dict[str, Set[str]] = {}
-        self.keyword_index: Dict[str, Set[str]] = {}
+        self.children: Dict[str, List[str]] = {}
+        self.author_index: Dict[str, List[str]] = {}
+        self.keyword_index: Dict[str, List[str]] = {}
         self._next_id = 1
 
     @staticmethod
@@ -77,13 +97,13 @@ class Repository:
         )
         # 원본 커밋, 그래프의 역방향 간선, 브랜치 포인터, 검색 색인을 동기화한다.
         self.commits[commit_id] = item
-        self.children[commit_id] = set()
+        self.children[commit_id] = []
         if parent:
-            self.children.setdefault(parent, set()).add(commit_id)
+            self.children.setdefault(parent, []).append(commit_id)
         self.branches[self.head] = commit_id
-        self.author_index.setdefault(item.author.casefold(), set()).add(commit_id)
+        self.author_index.setdefault(item.author.casefold(), []).append(commit_id)
         for keyword in self._tokens(item.message):
-            self.keyword_index.setdefault(keyword, set()).add(commit_id)
+            self.keyword_index.setdefault(keyword, []).append(commit_id)
         return item
 
     def create_branch(self, name: str) -> str:
@@ -107,29 +127,28 @@ class Repository:
         return f"Switched to {name} at {target}."
 
     def _topological_log(self, sort_by: Optional[str]) -> List[Commit]:
-        """Kahn 위상 정렬로 부모 우선 로그를 만들고 선택적 기준으로 후보를 고른다."""
-        # 간선을 부모 → 자식으로 보면 부모의 진입 차수는 0이므로 먼저 출력된다.
+        """Kahn 위상 정렬로 부모 우선 로그를 만든다. 준비 집합에서 우선 항목을 직접 고른다."""
         indegree = {commit_id: len(commit.parents) for commit_id, commit in self.commits.items()}
 
         def priority(commit_id: str):
             item = self.commits[commit_id]
-            if sort_by == "date":
-                return (item.date, item.commit_id)
             if sort_by == "author":
                 return (item.author.casefold(), item.date, item.commit_id)
             return (item.date, item.commit_id)
 
-        # 아직 부모가 모두 출력된 커밋만 우선순위 큐에 넣는다.
-        ready = [(priority(cid), cid) for cid, degree in indegree.items() if degree == 0]
-        heapq.heapify(ready)
+        ready = [cid for cid, degree in indegree.items() if degree == 0]
         ordered: List[Commit] = []
         while ready:
-            _, commit_id = heapq.heappop(ready)
+            best = 0
+            for index in range(1, len(ready)):
+                if priority(ready[index]) < priority(ready[best]):
+                    best = index
+            commit_id = ready.pop(best)
             ordered.append(self.commits[commit_id])
-            for child in self.children.get(commit_id, set()):
+            for child in self.children.get(commit_id, []):
                 indegree[child] -= 1
                 if indegree[child] == 0:
-                    heapq.heappush(ready, (priority(child), child))
+                    ready.append(child)
         if len(ordered) != len(self.commits):
             raise RuntimeError("commit graph contains a cycle")
         return ordered
@@ -152,8 +171,11 @@ class Repository:
                     node = previous[node]
                 return list(reversed(route))
             # 과제의 PATH 규칙은 무방향이므로 부모와 자식을 모두 이웃으로 본다.
-            neighbors = set(self.commits[current].parents) | self.children.get(current, set())
-            for neighbor in sorted(neighbors):
+            neighbors = list(self.commits[current].parents)
+            for child in self.children.get(current, []):
+                if child not in neighbors:
+                    neighbors.append(child)
+            for neighbor in merge_sort(neighbors):
                 if neighbor not in previous:
                     previous[neighbor] = current
                     queue.append(neighbor)
@@ -171,17 +193,17 @@ class Repository:
                 continue
             found.add(current)
             stack.extend(self.commits[current].parents)
-        return sorted(found, key=lambda cid: (self.commits[cid].date, cid))
+        return merge_sort(list(found), key=lambda cid: (self.commits[cid].date, cid))
 
     def search_keyword(self, keyword: str) -> List[Commit]:
         """키워드 역색인에서 일치하는 커밋을 날짜 순으로 반환한다."""
-        ids = self.keyword_index.get(keyword.casefold(), set())
-        return sorted((self.commits[cid] for cid in ids), key=lambda item: (item.date, item.commit_id))
+        ids = self.keyword_index.get(keyword.casefold(), [])
+        return merge_sort([self.commits[cid] for cid in ids], key=lambda item: (item.date, item.commit_id))
 
     def search_author(self, author: str) -> List[Commit]:
         """작성자 역색인에서 일치하는 커밋을 날짜 순으로 반환한다."""
-        ids = self.author_index.get(author.casefold(), set())
-        return sorted((self.commits[cid] for cid in ids), key=lambda item: (item.date, item.commit_id))
+        ids = self.author_index.get(author.casefold(), [])
+        return merge_sort([self.commits[cid] for cid in ids], key=lambda item: (item.date, item.commit_id))
 
 
 def format_commit(item: Commit) -> str:
